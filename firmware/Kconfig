@@ -1,0 +1,4 @@
+mainmenu "Soundwalk - captura de áudio"
+
+source "Kconfig.zephyr"
+rsource "$(ZEPHYR_NRF_MODULE_DIR)/applications/nrf5340_audio/src/drivers/Kconfig"
