@@ -21,17 +21,20 @@ CLASSES = (
 )
 SCENE_FOR_LABEL = {label: label for label in CLASSES}
 SCENE_FOR_LABEL.update({f"speech_in_{label.removeprefix('in_')}": label for label in CLASSES[2:]})
+ORIGINAL_CLASSES = tuple(SCENE_FOR_LABEL)
 EXPECTED_COUNTS = (6980, 1001, 1987)
 SAMPLE_RATE = 16000
 CLIP_SECONDS = 10
 
 
-def read_splits(root, limit=None, seed=42):
+def read_splits(root, limit=None, seed=42, *, keep_speech=False):
+    classes = ORIGINAL_CLASSES if keep_speech else CLASSES
+    class_ids = {label: index for index, label in enumerate(classes)}
     splits = {}
     seen = set()
     rng = random.Random(seed)
     for split, expected_count in zip(SPLITS, EXPECTED_COUNTS):
-        groups = {label: [] for label in CLASSES}
+        groups = {label: [] for label in classes}
         manifest = root / f"ahead_ds_{split}.csv"
         # utf-8-sig accepts manifests with or without a byte-order mark.
         with manifest.open(encoding="utf-8-sig", newline="") as stream:
@@ -47,8 +50,8 @@ def read_splits(root, limit=None, seed=42):
                 active = [label for label in SCENE_FOR_LABEL if row[label] == "1"]
                 if len(active) != 1 or any(row[label] not in ("0", "1") for label in SCENE_FOR_LABEL):
                     raise ValueError(f"Rótulo fora do formato one-hot: {name}")
-                scene = SCENE_FOR_LABEL[active[0]]
-                groups[scene].append((name, CLASSES.index(scene)))
+                scene = active[0] if keep_speech else SCENE_FOR_LABEL[active[0]]
+                groups[scene].append((name, class_ids[scene]))
                 count += 1
         if count != expected_count:
             raise ValueError(f"{manifest}: esperados {expected_count} clipes, encontrados {count}")
@@ -100,6 +103,7 @@ def main():
     parser.add_argument("--data", type=Path, default=Path("data/ahead"))
     parser.add_argument("--limit", type=int, help="máximo de clipes por cena e split")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--keep-speech", action="store_true", help="preserva os 14 rótulos originais")
     parser.add_argument("--metadata-only", action="store_true")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
@@ -108,9 +112,10 @@ def main():
     args.data.mkdir(parents=True, exist_ok=True)
     for split in SPLITS:
         download(args.data / f"ahead_ds_{split}.csv")
-    splits = read_splits(args.data, args.limit, args.seed)
+    classes = ORIGINAL_CLASSES if args.keep_speech else CLASSES
+    splits = read_splits(args.data, args.limit, args.seed, keep_speech=args.keep_speech)
     for split, records in splits.items():
-        counts = Counter(CLASSES[label] for _, label in records)
+        counts = Counter(classes[label] for _, label in records)
         print(f"{split}: {len(records)} clipes · {dict(counts)}", flush=True)
     if args.metadata_only:
         return

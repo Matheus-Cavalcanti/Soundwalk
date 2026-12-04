@@ -6,14 +6,14 @@ import numpy as np
 import tensorflow as tf
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
-from ahead import CLASSES, CLIP_SECONDS, REVISION, SAMPLE_RATE, read_splits
+from ahead import CLASSES, CLIP_SECONDS, ORIGINAL_CLASSES, REVISION, SAMPLE_RATE, read_splits
 from features import INPUT_SHAPE, load_split, logmel
 
 
 MODELS = ("linear", "cnn", "ds_cnn")
 
 
-def build_model(name):
+def build_model(name, class_count=len(CLASSES)):
     layers = tf.keras.layers
     inputs = tf.keras.Input(shape=INPUT_SHAPE)
     if name == "linear":
@@ -29,7 +29,7 @@ def build_model(name):
             else:
                 x = layers.Conv2D(filters, 3, 2, padding="same", activation="relu")(x)
         x = layers.GlobalAveragePooling2D()(x)
-    logits = layers.Dense(len(CLASSES))(x)
+    logits = layers.Dense(class_count)(x)
     model = tf.keras.Model(inputs, logits, name=name)
     model.compile(optimizer="adam", loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True))
     return model
@@ -38,7 +38,7 @@ def build_model(name):
 def calibrate_and_convert(model, train, labels, seed):
     rng = np.random.default_rng(seed)
     selected = []
-    for category in range(len(CLASSES)):
+    for category in range(model.output_shape[-1]):
         indices = np.flatnonzero(labels == category)
         selected.extend(rng.choice(indices, min(32, len(indices)), replace=False))
 
@@ -77,7 +77,7 @@ def quantize(window, tensor):
 def int8_logits(model_bytes, windows):
     interpreter, input_tensor, output_tensor = quantized_interpreter(model_bytes)
     output_scale, output_zero = output_tensor["quantization"]
-    logits = np.empty((len(windows), len(CLASSES)), dtype=np.float32)
+    logits = np.empty((len(windows), output_tensor["shape"][-1]), dtype=np.float32)
     for index, window in enumerate(windows):
         interpreter.set_tensor(input_tensor["index"], quantize(window, input_tensor)[None])
         interpreter.invoke()
@@ -86,21 +86,22 @@ def int8_logits(model_bytes, windows):
     return logits
 
 
-def metrics(logits, labels):
-    categories = list(range(len(CLASSES)))
-    scores = logits.reshape(len(labels), -1, len(CLASSES))
+def metrics(logits, labels, classes=CLASSES):
+    categories = list(range(len(classes)))
+    scores = logits.reshape(len(labels), -1, len(classes))
     predicted = scores.mean(axis=1).argmax(axis=1)
     window_targets = np.repeat(labels, scores.shape[1])
     per_class = f1_score(labels, predicted, labels=categories, average=None, zero_division=0)
+    per_window_class = f1_score(window_targets, logits.argmax(axis=1), labels=categories,
+                                average=None, zero_division=0)
     return {
         "clips": len(labels),
         "accuracy": accuracy_score(labels, predicted),
         "macro_f1": float(per_class.mean()),
-        "f1_by_class": dict(zip(CLASSES, per_class.tolist())),
+        "f1_by_class": dict(zip(classes, per_class.tolist())),
         "confusion_matrix": confusion_matrix(labels, predicted, labels=categories).tolist(),
-        "window_macro_f1_against_clip_labels": f1_score(
-            window_targets, logits.argmax(axis=1), labels=categories, average="macro", zero_division=0,
-        ),
+        "window_macro_f1_against_clip_labels": float(per_window_class.mean()),
+        "window_f1_by_class_against_clip_labels": dict(zip(classes, per_window_class.tolist())),
     }
 
 
@@ -122,16 +123,21 @@ def write_reference(destination, model_bytes):
 def main():
     parser = argparse.ArgumentParser(description="Compara modelos leves para o Soundwalk")
     parser.add_argument("--data", type=Path, default=Path("data/ahead"))
-    parser.add_argument("--out", type=Path, default=Path("results/ahead"))
+    parser.add_argument("--out", type=Path, help="pasta dos resultados (padrão: results/ahead ou results/ahead14)")
     parser.add_argument("--limit", type=int, help="máximo de clipes por cena e split")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--keep-speech", action="store_true", help="treina com os 14 rótulos originais")
+    parser.add_argument("--model", choices=MODELS, help="treina somente a arquitetura indicada")
     args = parser.parse_args()
     if args.epochs < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--epochs e --limit devem ser positivos")
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    records = read_splits(args.data, args.limit, args.seed)
+    out = args.out or Path("results/ahead14" if args.keep_speech else "results/ahead")
+    classes = ORIGINAL_CLASSES if args.keep_speech else CLASSES
+    models = (args.model,) if args.model else MODELS
+    out.mkdir(parents=True, exist_ok=True)
+    records = read_splits(args.data, args.limit, args.seed, keep_speech=args.keep_speech)
     # Use five windows per training clip and all ten for validation and test.
     train_seconds = np.arange(0, CLIP_SECONDS, 2)
     eval_seconds = np.arange(CLIP_SECONDS)
@@ -142,48 +148,49 @@ def main():
     train_targets = np.repeat(train_labels, len(train_seconds))
     val_inputs = validation.reshape(-1, *INPUT_SHAPE)
     val_targets = np.repeat(val_labels, len(eval_seconds))
-    class_counts = np.bincount(train_targets, minlength=len(CLASSES))
-    class_weights = dict(enumerate((len(train_targets) / (len(CLASSES) * class_counts)).tolist()))
+    class_counts = np.bincount(train_targets, minlength=len(classes))
+    class_weights = dict(enumerate((len(train_targets) / (len(classes) * class_counts)).tolist()))
 
     comparisons = {}
-    for name in MODELS:
+    for name in models:
         tf.keras.utils.set_random_seed(args.seed)
-        model = build_model(name)
-        model.fit(train_inputs, train_targets, batch_size=64, epochs=args.epochs,
-                  validation_data=(val_inputs, val_targets), class_weight=class_weights, verbose=2,
-                  callbacks=[tf.keras.callbacks.EarlyStopping(patience=5, restore_best_weights=True)])
+        model = build_model(name, len(classes))
+        history = model.fit(train_inputs, train_targets, batch_size=64, epochs=args.epochs,
+                            validation_data=(val_inputs, val_targets), class_weight=class_weights, verbose=2,
+                            callbacks=[tf.keras.callbacks.EarlyStopping(patience=5, restore_best_weights=True)])
 
-        model.save(args.out / f"{name}.keras")
+        model.save(out / f"{name}.keras")
         quantized = calibrate_and_convert(model, train_inputs, train_targets, args.seed)
-        (args.out / f"{name}.tflite").write_bytes(quantized)
+        (out / f"{name}.tflite").write_bytes(quantized)
         comparisons[name] = {
             "parameters": model.count_params(),
+            "epochs_completed": len(history.epoch),
             "tflite_bytes": len(quantized),
-            "val_float": metrics(model.predict(val_inputs, batch_size=128, verbose=0), val_labels),
-            "val_int8": metrics(int8_logits(quantized, val_inputs), val_labels),
+            "val_float": metrics(model.predict(val_inputs, batch_size=128, verbose=0), val_labels, classes),
+            "val_int8": metrics(int8_logits(quantized, val_inputs), val_labels, classes),
         }
         print(f"{name} · macro-F1 int8 na validação: {comparisons[name]['val_int8']['macro_f1']:.3f}",
               flush=True)
 
-    winner = max(MODELS, key=lambda name: (comparisons[name]["val_int8"]["macro_f1"],
+    winner = max(models, key=lambda name: (comparisons[name]["val_int8"]["macro_f1"],
                                            -comparisons[name]["tflite_bytes"]))
     test, test_labels = load_split(args.data, records["testing"], eval_seconds)
     test_inputs = test.reshape(-1, *INPUT_SHAPE)
-    model = tf.keras.models.load_model(args.out / f"{winner}.keras", compile=False)
-    quantized = (args.out / f"{winner}.tflite").read_bytes()
+    model = tf.keras.models.load_model(out / f"{winner}.keras", compile=False)
+    quantized = (out / f"{winner}.tflite").read_bytes()
     report = {
         "revision": REVISION,
         "seed": args.seed,
         "limit_per_class_per_split": args.limit,
         "epochs_max": args.epochs,
-        "class_order": CLASSES,
+        "class_order": classes,
         "validation": comparisons,
         "selected_by_validation_int8_f1": winner,
-        "test_float": metrics(model.predict(test_inputs, batch_size=128, verbose=0), test_labels),
-        "test_int8": metrics(int8_logits(quantized, test_inputs), test_labels),
+        "test_float": metrics(model.predict(test_inputs, batch_size=128, verbose=0), test_labels, classes),
+        "test_int8": metrics(int8_logits(quantized, test_inputs), test_labels, classes),
     }
-    (args.out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    write_reference(args.out / "reference.npz", quantized)
+    (out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_reference(out / "reference.npz", quantized)
     print(f"{winner} · macro-F1 int8 no teste: {report['test_int8']['macro_f1']:.3f}")
 
 

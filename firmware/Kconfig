@@ -2,3 +2,11 @@ mainmenu "Soundwalk - captura de áudio"
 
 source "Kconfig.zephyr"
 rsource "$(ZEPHYR_NRF_MODULE_DIR)/applications/nrf5340_audio/src/drivers/Kconfig"
+
+config SOUNDWALK_INFERENCE_SELF_TEST
+	bool "Run the Soundwalk int8 inference self-test at boot"
+	depends on CPP && TENSORFLOW_LITE_MICRO
+
+config SOUNDWALK_LIVE
+	bool "Classify acoustic scenes from the onboard microphone"
+	depends on CPP && TENSORFLOW_LITE_MICRO && CMSIS_DSP_TRANSFORM && FPU
