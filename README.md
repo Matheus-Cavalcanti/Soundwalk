@@ -1,6 +1,6 @@
 # Soundwalk
 
-Aluno: Matheus Cavalcanti de Santana\
+Aluno: Matheus Cavalcanti de Santana
 
 O Soundwalk é um projeto da disciplina de Inteligência Artificial Embarcada que classifica cenas sonoras em tempo real na nRF5340 Audio DK. Uma CNN quantizada em int8, treinada com as 14 classes da AHEAD-DS, usa os últimos 3 segundos de áudio para atualizar a classificação a cada 500 ms. [Base AHEAD-DS](https://huggingface.co/datasets/hzhongresearch/ahead_ds)
 
